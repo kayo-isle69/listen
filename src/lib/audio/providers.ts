@@ -51,7 +51,7 @@ export function parseCookiesInput(raw?: string): string {
 
   // Detect Netscape cookies.txt format (lines with 7 tab-separated columns).
   if (trimmed.includes("\t")) {
-    const pairs: string[] = [];
+    const ytCookies = new Map<string, string>();
     for (const line of trimmed.split(/\r?\n/)) {
       const l = line.trim();
       if (!l || (l.startsWith("#") && !l.startsWith("#HttpOnly_"))) continue;
@@ -61,16 +61,14 @@ export function parseCookiesInput(raw?: string): string {
         const domain = cols[0].toLowerCase();
         const name = cols[5].trim();
         const value = cols[6].trim();
-        if (
-          name &&
-          value &&
-          (domain.includes("youtube.com") || domain.includes("google.com"))
-        ) {
-          pairs.push(`${name}=${value}`);
+        if (name && value && domain.includes("youtube.com")) {
+          ytCookies.set(name, value);
         }
       }
     }
-    if (pairs.length > 0) return pairs.join("; ");
+    if (ytCookies.size > 0) {
+      return [...ytCookies.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+    }
   }
 
   return trimmed.replace(/[\r\n]+/g, "; ");
