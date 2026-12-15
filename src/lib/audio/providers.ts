@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { assertSafeExternalUrl, safeFetchExternal } from "../net-safety";
 import type { AudioProvider, AudioQuality } from "../types";
+import { fetchAuthenticatedTvAudioFormats } from "./yt-ejs-solver";
 
 export interface ResolvedAudioStream {
   url: string;
@@ -291,7 +292,6 @@ const INNERTUBE_CLIENTS = [
     version: "1.60.19",
     ua: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
     extra: { androidSdkVersion: 32, osName: "Android", osVersion: "12" },
-    supportsCookies: false,
   },
   {
     name: "IOS",
@@ -303,21 +303,6 @@ const INNERTUBE_CLIENTS = [
       osName: "iPhone",
       osVersion: "18.3.2.22D82",
     },
-    supportsCookies: false,
-  },
-  {
-    name: "TVHTML5",
-    version: "7.20250101.19.00",
-    ua: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
-    extra: {},
-    supportsCookies: true,
-  },
-  {
-    name: "WEB_CREATOR",
-    version: "1.20250101.00.00",
-    ua: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    extra: {},
-    supportsCookies: true,
   },
 ] as const;
 
@@ -327,34 +312,44 @@ async function* yieldInnerTube(
   errors: string[]
 ): AsyncGenerator<ResolvedAudioStream> {
   const cookieHeader = parseCookiesInput(process.env.YOUTUBE_COOKIES);
-  const authHeader = cookieHeader ? buildSapisidHash(cookieHeader) : null;
 
-  // When cookies are configured, try cookie-authenticated clients first so datacenter IPs pass bot checks.
-  const orderedClients = cookieHeader
-    ? [
-        ...INNERTUBE_CLIENTS.filter((c) => c.supportsCookies),
-        ...INNERTUBE_CLIENTS.filter((c) => !c.supportsCookies),
-      ]
-    : INNERTUBE_CLIENTS.filter((c) => !c.supportsCookies);
-
-  for (const client of orderedClients) {
+  // 1. When YOUTUBE_COOKIES is set, run authenticated tv_downgraded + pure-JS yt-dlp/ejs solver first.
+  if (cookieHeader) {
     try {
-      const reqHeaders: Record<string, string> = {
-        "Content-Type": "application/json",
-        "User-Agent": client.ua,
-      };
-      if (cookieHeader && client.supportsCookies) {
-        reqHeaders.Cookie = cookieHeader;
-        reqHeaders.Origin = "https://www.youtube.com";
-        reqHeaders["X-Origin"] = "https://www.youtube.com";
-        if (authHeader) reqHeaders.Authorization = authHeader;
+      const solved = await fetchAuthenticatedTvAudioFormats(
+        videoId,
+        cookieHeader
+      );
+      const ranked = rankAudioCandidates(solved, quality);
+      for (const cand of ranked) {
+        const { format, mimeType } = formatFromMime(cand.mimeType);
+        yield {
+          url: cand.url,
+          provider: "innertube",
+          format,
+          mimeType,
+          sizeBytes: cand.sizeBytes,
+          headers: { "User-Agent": cand.userAgent },
+        };
       }
+    } catch (err) {
+      errors.push(
+        `innertube(tv_ejs): ${err instanceof Error ? err.message : "failed"}`
+      );
+    }
+  }
 
+  // 2. Keyless mobile clients fallback.
+  for (const client of INNERTUBE_CLIENTS) {
+    try {
       const res = await fetch(
         "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
         {
           method: "POST",
-          headers: reqHeaders,
+          headers: {
+            "Content-Type": "application/json",
+            "User-Agent": client.ua,
+          },
           body: JSON.stringify({
             context: {
               client: {
