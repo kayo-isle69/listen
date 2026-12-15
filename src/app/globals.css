@@ -1,0 +1,56 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #090a0b;
+  --bg-surface-1: #111214;
+  --bg-surface-2: #18191c;
+  --bg-surface-3: #222428;
+  --border-hairline: #23252a;
+  --border-strong: #34373f;
+  --ink-primary: #f7f8f8;
+  --ink-secondary: #b3b8c2;
+  --ink-muted: #6e737d;
+  --accent: #1ed760;
+  --accent-hover: #1fdf64;
+  --accent-soft: rgba(30, 215, 96, 0.12);
+  --semantic-error: #f3727f;
+  --semantic-warn: #ffa42b;
+  --semantic-info: #539df5;
+}
+
+@theme inline {
+  --color-canvas: var(--bg-canvas);
+  --color-surface-1: var(--bg-surface-1);
+  --color-surface-2: var(--bg-surface-2);
+  --color-surface-3: var(--bg-surface-3);
+  --color-hairline: var(--border-hairline);
+  --color-hairline-strong: var(--border-strong);
+  --color-ink: var(--ink-primary);
+  --color-ink-secondary: var(--ink-secondary);
+  --color-ink-muted: var(--ink-muted);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-error: var(--semantic-error);
+  --color-warn: var(--semantic-warn);
+  --color-info: var(--semantic-info);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+html {
+  color-scheme: dark;
+  background-color: var(--bg-canvas);
+}
+
+body {
+  background:
+    radial-gradient(900px 420px at 50% -120px, rgba(30, 215, 96, 0.09), transparent 65%),
+    var(--bg-canvas);
+  color: var(--ink-primary);
+  font-family: var(--font-geist-sans), system-ui, -apple-system, sans-serif;
+}
+
+::selection {
+  background: rgba(30, 215, 96, 0.25);
+  color: #ffffff;
+}
