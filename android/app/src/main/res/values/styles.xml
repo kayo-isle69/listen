@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Listen" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">#090a0b</item>
+        <item name="android:colorPrimary">#1ed760</item>
+        <item name="android:colorAccent">#1ed760</item>
+    </style>
+</resources>

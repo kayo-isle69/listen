@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
 
@@ -16,6 +16,20 @@ export const metadata: Metadata = {
   title: "Listen — YouTube & Spotify Audio Downloader",
   description:
     "Download single songs or full playlists as tagged MP3s or a ready-to-save ZIP archive directly in your browser.",
+  manifest: "/manifest.webmanifest",
+  icons: {
+    icon: "/icon.svg",
+    apple: "/icon.svg",
+  },
+  appleWebApp: {
+    capable: true,
+    statusBarStyle: "black-translucent",
+    title: "Listen",
+  },
+};
+
+export const viewport: Viewport = {
+  themeColor: "#090a0b",
 };
 
 export default function RootLayout({

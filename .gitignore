@@ -35,6 +35,11 @@ yarn-error.log*
 !.env.example
 .tmp-test/
 
+# android build artifacts
+/android/.gradle/
+/android/build/
+/android/app/build/
+
 # vercel
 .vercel
 

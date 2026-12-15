@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Archive,
@@ -11,18 +11,33 @@ import {
   ListMusic,
   Loader2,
   Music2,
+  Play,
   RotateCcw,
   Search,
   Sparkles,
   X,
 } from "lucide-react";
 import {
+  clearActiveJob,
+  clearPendingZip,
+  clearStoredTracks,
+  getActiveJob,
+  getPendingZip,
+  type StoredBatchJob,
+  type StoredPendingZip,
+} from "@/lib/client/bg-db";
+import {
+  BackgroundKeepAlive,
+  notifyBackgroundComplete,
+  saveBytesSmart,
+} from "@/lib/client/bg-keepalive";
+import type {
+  WorkerInboundMessage,
+  WorkerOutboundMessage,
+} from "@/lib/client/batch-worker";
+import {
   downloadTrackFile,
   formatDuration,
-  packFilesToZip,
-  runConcurrentBatch,
-  saveBytesToDisk,
-  type DownloadedTrackFile,
   type TrackProgressState,
 } from "@/lib/client/downloader";
 import {
@@ -32,11 +47,7 @@ import {
   type ResolveResponse,
   type TrackItem,
 } from "@/lib/types";
-import {
-  inferModeFromParsed,
-  parseMusicUrl,
-  sanitizeFilename,
-} from "@/lib/url-parser";
+import { inferModeFromParsed, parseMusicUrl } from "@/lib/url-parser";
 
 const QUALITIES: AudioQuality[] = ["128", "256", "320"];
 
@@ -58,16 +69,70 @@ export function ListenStudio() {
   const [batchRunning, setBatchRunning] = useState(false);
   const [packingZip, setPackingZip] = useState(false);
   const [batchNotice, setBatchNotice] = useState<string | null>(null);
-  const [lastZipMeta, setLastZipMeta] = useState<{
-    filename: string;
-    bytes: Uint8Array;
-    count: number;
-    failedCount: number;
-    nativeFallbackUsed: boolean;
-  } | null>(null);
+  const [pendingZip, setPendingZip] = useState<StoredPendingZip | null>(null);
+  const [resumableJob, setResumableJob] = useState<StoredBatchJob | null>(null);
 
-  const abortRef = useRef<AbortController | null>(null);
+  const workerRef = useRef<Worker | null>(null);
   const resolveAbortRef = useRef<AbortController | null>(null);
+  const keepAliveRef = useRef<BackgroundKeepAlive | null>(null);
+  const pendingAutoSaveRef = useRef<StoredPendingZip | null>(null);
+  const activeRunIdRef = useRef(0);
+  const batchMetaRef = useRef<{ total: number; done: number; title: string }>({
+    total: 0,
+    done: 0,
+    title: "Listen",
+  });
+
+  // Register PWA service worker + restore any pending background ZIP or interrupted batch from IndexedDB.
+  useEffect(() => {
+    const keepAlive = new BackgroundKeepAlive();
+    keepAliveRef.current = keepAlive;
+
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
+
+    let mounted = true;
+    void (async () => {
+      try {
+        const [savedZip, savedJob] = await Promise.all([
+          getPendingZip(),
+          getActiveJob(),
+        ]);
+        if (!mounted) return;
+        if (savedZip) setPendingZip(savedZip);
+        if (savedJob && savedJob.tracks.length > 0) {
+          setResumableJob(savedJob);
+        }
+      } catch {
+        // IndexedDB unavailable in strict private mode; degrade cleanly.
+      }
+    })();
+
+    const onVisChange = () => {
+      if (
+        document.visibilityState === "visible" &&
+        pendingAutoSaveRef.current
+      ) {
+        const ready = pendingAutoSaveRef.current;
+        pendingAutoSaveRef.current = null;
+        saveBytesSmart(
+          new Uint8Array(ready.bytes),
+          ready.filename,
+          "application/zip"
+        );
+      }
+    };
+    document.addEventListener("visibilitychange", onVisChange);
+
+    return () => {
+      mounted = false;
+      document.removeEventListener("visibilitychange", onVisChange);
+      workerRef.current?.terminate();
+      workerRef.current = null;
+      keepAlive.dispose();
+    };
+  }, []);
 
   const parsed = useMemo(
     () => (urlInput.trim() ? parseMusicUrl(urlInput, mode) : null),
@@ -95,6 +160,20 @@ export function ListenStudio() {
     return result.tracks.filter((t) => trackStates[t.id]?.phase === "failed");
   }, [result, trackStates]);
 
+  function stopActiveWorker() {
+    activeRunIdRef.current++;
+    if (workerRef.current) {
+      const cancelMsg: WorkerInboundMessage = { type: "cancel" };
+      workerRef.current.postMessage(cancelMsg);
+      workerRef.current.terminate();
+      workerRef.current = null;
+    }
+    keepAliveRef.current?.stop();
+    pendingAutoSaveRef.current = null;
+    setBatchRunning(false);
+    setPackingZip(false);
+  }
+
   function handleUrlChange(next: string) {
     if (resolveAbortRef.current) {
       resolveAbortRef.current.abort();
@@ -112,18 +191,14 @@ export function ListenStudio() {
     resolveAbortRef.current?.abort();
     resolveAbortRef.current = null;
     setResolving(false);
-    abortRef.current?.abort();
-    abortRef.current = null;
+    stopActiveWorker();
     setUrlInput("");
     setResolveError(null);
     setResult(null);
     setSelectedIds(new Set());
     setTrackStates({});
     setFilterQuery("");
-    setBatchRunning(false);
-    setPackingZip(false);
     setBatchNotice(null);
-    setLastZipMeta(null);
   }
 
   async function handleResolve(e?: React.FormEvent) {
@@ -139,14 +214,10 @@ export function ListenStudio() {
     const resolveAc = new AbortController();
     resolveAbortRef.current = resolveAc;
 
-    abortRef.current?.abort();
-    abortRef.current = null;
-    setBatchRunning(false);
-    setPackingZip(false);
+    stopActiveWorker();
     setResolving(true);
     setResolveError(null);
     setBatchNotice(null);
-    setLastZipMeta(null);
     setTrackStates({});
     setFilterQuery("");
 
@@ -167,7 +238,6 @@ export function ListenStudio() {
 
       setResult(data);
       setMode(data.mode);
-      // Pre-select all tracks up to the 50-track ZIP batch limit.
       const initialSelected = new Set(
         data.tracks.slice(0, MAX_ZIP_BATCH).map((t) => t.id)
       );
@@ -224,13 +294,14 @@ export function ListenStudio() {
     }
 
     setBatchNotice(null);
+    void keepAliveRef.current?.start(track.title, track.artist || "Listen");
     try {
       const file = await downloadTrackFile(track, quality, {
         collectionTitle: result?.collectionTitle,
         onProgress: (state) =>
           setTrackStates((prev) => ({ ...prev, [track.id]: state })),
       });
-      saveBytesToDisk(file.bytes, file.filename, file.mimeType);
+      saveBytesSmart(file.bytes, file.filename, file.mimeType);
     } catch (err) {
       setTrackStates((prev) => ({
         ...prev,
@@ -240,126 +311,235 @@ export function ListenStudio() {
           error: err instanceof Error ? err.message : "Download failed.",
         },
       }));
+    } finally {
+      if (!batchRunning) {
+        keepAliveRef.current?.stop();
+      }
     }
   }
 
-  async function runZipDownload(tracksToFetch: TrackItem[]) {
-    if (!result || tracksToFetch.length === 0 || batchRunning) return;
+  async function startWorkerZipBatch(
+    tracksToFetch: TrackItem[],
+    collectionTitle: string,
+    batchQuality: AudioQuality,
+    resume = false
+  ) {
+    if (tracksToFetch.length === 0 || batchRunning) return;
 
-    // Enforce the 50-track cap even on Retry Failed paths spanning multiple batches.
     const batch = tracksToFetch.slice(0, MAX_ZIP_BATCH);
     const overflowCount = tracksToFetch.length - batch.length;
 
-    const ac = new AbortController();
-    abortRef.current = ac;
+    const runId = ++activeRunIdRef.current;
     setBatchRunning(true);
     setPackingZip(false);
     setBatchNotice(null);
-    setLastZipMeta(null);
+    setResumableJob(null);
+    pendingAutoSaveRef.current = null;
 
-    const isOwner = () => !ac.signal.aborted && abortRef.current === ac;
-
-    // Reset progress only for tracks in this batch; overflow failed tracks remain retryable.
-    setTrackStates((prev) => {
-      const next = { ...prev };
-      for (const t of batch) {
-        next[t.id] = { phase: "idle", percent: 0 };
-      }
-      return next;
-    });
-
-    try {
-      const { succeeded, failed, budgetReached } = await runConcurrentBatch(
-        batch,
-        quality,
-        {
-          collectionTitle: result.collectionTitle,
-          signal: ac.signal,
-          onTrackProgress: (id, state) => {
-            if (isOwner()) {
-              setTrackStates((prev) => ({ ...prev, [id]: state }));
-            }
-          },
+    if (!resume) {
+      setTrackStates((prev) => {
+        const next = { ...prev };
+        for (const t of batch) {
+          next[t.id] = { phase: "idle", percent: 0 };
         }
-      );
-
-      if (!isOwner()) {
-        if (abortRef.current === ac) {
-          setBatchNotice("Batch download cancelled.");
-        }
-        return;
-      }
-
-      if (succeeded.length === 0) {
-        setBatchNotice(
-          "Every track in this batch failed. Try again or check your provider settings."
-        );
-        return;
-      }
-
-      setPackingZip(true);
-      const zipBytes = await packFilesToZip(
-        succeeded.map((f: DownloadedTrackFile) => ({
-          filename: f.filename,
-          bytes: f.bytes,
-        }))
-      );
-
-      // Re-check cancellation and run ownership after async packing finishes.
-      if (!isOwner()) {
-        if (abortRef.current === ac) {
-          setBatchNotice("Batch download cancelled.");
-        }
-        return;
-      }
-
-      const zipBase = sanitizeFilename(
-        result.collectionTitle || "listen-playlist",
-        80
-      );
-      const zipFilename = `${zipBase}.zip`;
-      const nativeFallbackUsed = succeeded.some((f) => f.format !== "mp3");
-
-      setLastZipMeta({
-        filename: zipFilename,
-        bytes: zipBytes,
-        count: succeeded.length,
-        failedCount: failed.length + overflowCount,
-        nativeFallbackUsed,
+        return next;
       });
+    }
 
-      saveBytesToDisk(zipBytes, zipFilename, "application/zip");
+    batchMetaRef.current = {
+      total: batch.length,
+      done: 0,
+      title: collectionTitle || "Listen Playlist",
+    };
 
-      if (budgetReached) {
-        setBatchNotice(
-          `Browser 250 MB ZIP cap reached: saved ${succeeded.length} songs to ${zipFilename}. Click Retry Failed for the rest.`
-        );
-      } else if (failed.length + overflowCount > 0) {
-        setBatchNotice(
-          `Saved ${succeeded.length} of ${batch.length} songs to ${zipFilename}. ${failed.length + overflowCount} track(s) remaining — click Retry Failed.`
-        );
-      } else {
-        setBatchNotice(
-          `Saved ${succeeded.length} song${succeeded.length === 1 ? "" : "s"} to ${zipFilename}.`
-        );
+    // Request notification permission softly on first batch click (non-blocking).
+    if (
+      typeof window !== "undefined" &&
+      "Notification" in window &&
+      Notification.permission === "default"
+    ) {
+      void Notification.requestPermission().catch(() => {});
+    }
+
+    await keepAliveRef.current?.start(
+      `Downloading 0 / ${batch.length}`,
+      collectionTitle || "Listen"
+    );
+
+    const worker = new Worker(
+      new URL("@/lib/client/batch-worker.ts", import.meta.url),
+      { type: "module" }
+    );
+    workerRef.current = worker;
+
+    const completedSet = new Set<string>();
+
+    worker.onmessage = async (event: MessageEvent<WorkerOutboundMessage>) => {
+      if (activeRunIdRef.current !== runId) return;
+      const msg = event.data;
+
+      if (msg.type === "track-progress") {
+        setTrackStates((prev) => ({ ...prev, [msg.trackId]: msg.state }));
+        if (msg.state.phase === "done" || msg.state.phase === "failed") {
+          if (!completedSet.has(msg.trackId)) {
+            completedSet.add(msg.trackId);
+            batchMetaRef.current.done = completedSet.size;
+            keepAliveRef.current?.updateProgress(
+              `Downloading ${completedSet.size} / ${batch.length}`,
+              batchMetaRef.current.title
+            );
+          }
+        }
+        return;
       }
-    } catch (err) {
-      if (isOwner()) {
-        setBatchNotice(
-          err instanceof Error ? err.message : "Failed to build ZIP archive."
+
+      if (msg.type === "packing") {
+        setPackingZip(true);
+        keepAliveRef.current?.updateProgress(
+          `Packing ${msg.count} songs into ZIP...`,
+          batchMetaRef.current.title
         );
+        return;
       }
-    } finally {
-      if (abortRef.current === ac) {
+
+      if (msg.type === "complete") {
+        worker.terminate();
+        if (workerRef.current === worker) workerRef.current = null;
         setPackingZip(false);
         setBatchRunning(false);
-        abortRef.current = null;
+        keepAliveRef.current?.stop();
+
+        const storedZip = await getPendingZip().catch(() => null);
+        if (activeRunIdRef.current !== runId) return;
+
+        if (storedZip) {
+          setPendingZip(storedZip);
+          if (document.visibilityState === "visible") {
+            saveBytesSmart(
+              new Uint8Array(storedZip.bytes),
+              storedZip.filename,
+              "application/zip"
+            );
+          } else {
+            // Browser is in the background: queue auto-save for the instant the user returns + notify.
+            pendingAutoSaveRef.current = storedZip;
+            void notifyBackgroundComplete(
+              "Listen — ZIP Ready",
+              `${msg.count} song${msg.count === 1 ? "" : "s"} packed into ${msg.filename}. Open Listen to save.`
+            );
+          }
+        }
+
+        const totalFailed = msg.failedCount + overflowCount;
+        if (msg.budgetReached) {
+          setBatchNotice(
+            `Browser 250 MB ZIP cap reached: packed ${msg.count} songs into ${msg.filename}. Click Retry Failed for the rest.`
+          );
+        } else if (totalFailed > 0) {
+          setBatchNotice(
+            `Ready: ${msg.count} of ${batch.length} songs in ${msg.filename}. ${totalFailed} track(s) remaining — click Retry Failed.`
+          );
+        } else {
+          setBatchNotice(
+            `Ready: ${msg.count} song${msg.count === 1 ? "" : "s"} in ${msg.filename}.`
+          );
+        }
+        return;
       }
+
+      if (msg.type === "cancelled") {
+        worker.terminate();
+        if (workerRef.current === worker) workerRef.current = null;
+        setPackingZip(false);
+        setBatchRunning(false);
+        keepAliveRef.current?.stop();
+        setBatchNotice("Batch download cancelled.");
+        return;
+      }
+
+      if (msg.type === "error") {
+        worker.terminate();
+        if (workerRef.current === worker) workerRef.current = null;
+        setPackingZip(false);
+        setBatchRunning(false);
+        keepAliveRef.current?.stop();
+        setBatchNotice(msg.message);
+      }
+    };
+
+    worker.onerror = () => {
+      if (activeRunIdRef.current !== runId) return;
+      worker.terminate();
+      if (workerRef.current === worker) workerRef.current = null;
+      setPackingZip(false);
+      setBatchRunning(false);
+      keepAliveRef.current?.stop();
+      setBatchNotice("Background worker hit an unexpected error. Try again.");
+    };
+
+    const startMsg: WorkerInboundMessage = {
+      type: "start",
+      tracks: batch,
+      quality: batchQuality,
+      collectionTitle,
+      resume,
+    };
+    worker.postMessage(startMsg);
+  }
+
+  function runZipDownload(tracksToFetch: TrackItem[]) {
+    if (!result) return;
+    void startWorkerZipBatch(
+      tracksToFetch,
+      result.collectionTitle || "listen-playlist",
+      quality,
+      false
+    );
+  }
+
+  function handleResumeInterruptedJob() {
+    if (!resumableJob || batchRunning) return;
+    const job = resumableJob;
+    setResult({
+      mode: "playlist",
+      platform: job.tracks[0]?.sourcePlatform ?? "youtube",
+      collectionTitle: job.collectionTitle,
+      collectionCoverUrl: job.tracks[0]?.thumbnailUrl,
+      totalTracks: job.tracks.length,
+      tracks: job.tracks,
+    });
+    setMode("playlist");
+    setQuality(job.quality);
+    setSelectedIds(new Set(job.tracks.map((t) => t.id)));
+
+    const restoredStates: Record<string, TrackProgressState> = {};
+    for (const id of job.completedIds) {
+      restoredStates[id] = { phase: "done", percent: 100 };
     }
+    setTrackStates(restoredStates);
+
+    void startWorkerZipBatch(job.tracks, job.collectionTitle, job.quality, true);
+  }
+
+  async function dismissResumableJob() {
+    setResumableJob(null);
+    await Promise.all([
+      clearActiveJob().catch(() => {}),
+      clearStoredTracks().catch(() => {}),
+    ]);
+  }
+
+  async function dismissPendingZip() {
+    setPendingZip(null);
+    pendingAutoSaveRef.current = null;
+    await clearPendingZip().catch(() => {});
   }
 
   function cancelBatch() {
-    abortRef.current?.abort();
+    stopActiveWorker();
+    void clearActiveJob().catch(() => {});
+    void clearStoredTracks().catch(() => {});
+    setBatchNotice("Batch download cancelled.");
   }
 
   const batchProgress = useMemo(() => {
@@ -403,16 +583,89 @@ export function ListenStudio() {
 
           <div className="hidden sm:flex items-center gap-2 text-[11px] font-mono text-ink-secondary">
             <span className="rounded-full border border-hairline bg-surface-1 px-2.5 py-1">
-              YouTube
-            </span>
-            <span className="rounded-full border border-hairline bg-surface-1 px-2.5 py-1">
-              Spotify
+              Background Worker
             </span>
             <span className="rounded-full border border-hairline bg-surface-1 px-2.5 py-1 text-accent">
               Browser ZIP
             </span>
           </div>
         </header>
+
+        {/* Background-completed ZIP recovery banner */}
+        {pendingZip && !batchRunning && (
+          <div className="rounded-2xl border border-accent/40 bg-accent/10 p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <CheckCircle2 className="h-5 w-5 text-accent shrink-0" />
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-ink truncate">
+                  ZIP Ready: {pendingZip.filename}
+                </p>
+                <p className="text-xs text-ink-secondary">
+                  {pendingZip.count} song{pendingZip.count === 1 ? "" : "s"}{" "}
+                  stored locally &middot;{" "}
+                  {(pendingZip.bytes.byteLength / (1024 * 1024)).toFixed(1)} MB
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  saveBytesSmart(
+                    new Uint8Array(pendingZip.bytes),
+                    pendingZip.filename,
+                    "application/zip"
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-full bg-accent px-4 py-1.5 text-xs font-semibold text-black hover:bg-accent-hover"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Save ZIP
+              </button>
+              <button
+                type="button"
+                onClick={() => void dismissPendingZip()}
+                aria-label="Dismiss saved ZIP"
+                className="rounded-full p-1.5 text-ink-secondary hover:bg-surface-2 hover:text-ink"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Interrupted background batch resume banner */}
+        {resumableJob && !batchRunning && (
+          <div className="rounded-2xl border border-info/40 bg-info/10 p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-ink truncate">
+                Unfinished batch: {resumableJob.collectionTitle}
+              </p>
+              <p className="text-xs text-ink-secondary">
+                {resumableJob.completedIds.length} of{" "}
+                {resumableJob.tracks.length} songs already saved — resume
+                without re-downloading.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleResumeInterruptedJob}
+                className="inline-flex items-center gap-1.5 rounded-full bg-accent px-4 py-1.5 text-xs font-semibold text-black hover:bg-accent-hover"
+              >
+                <Play className="h-3.5 w-3.5" />
+                Resume Batch
+              </button>
+              <button
+                type="button"
+                onClick={() => void dismissResumableJob()}
+                className="rounded-full border border-hairline bg-surface-1 px-3 py-1.5 text-xs text-ink-secondary hover:text-ink"
+              >
+                Discard
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Link command panel */}
         <form
@@ -544,8 +797,8 @@ export function ListenStudio() {
               <span className="text-error">{parsed.error}</span>
             ) : (
               <span className="text-ink-muted">
-                Supports YouTube videos, YouTube Music, YouTube playlists, and
-                Spotify tracks, albums &amp; playlists.
+                Keep the browser open in the background — downloads run in a
+                worker and auto-save when you return.
               </span>
             )}
           </div>
@@ -648,13 +901,13 @@ export function ListenStudio() {
               <div className="px-5 py-3 border-b border-hairline bg-surface-2/70 flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="text-ink-secondary">{batchNotice}</span>
                 <div className="flex items-center gap-2">
-                  {lastZipMeta && (
+                  {pendingZip && (
                     <button
                       type="button"
                       onClick={() =>
-                        saveBytesToDisk(
-                          lastZipMeta.bytes,
-                          lastZipMeta.filename,
+                        saveBytesSmart(
+                          new Uint8Array(pendingZip.bytes),
+                          pendingZip.filename,
                           "application/zip"
                         )
                       }
@@ -795,11 +1048,11 @@ export function ListenStudio() {
             <div className="rounded-xl border border-hairline bg-surface-1/70 p-4 space-y-1.5">
               <div className="flex items-center gap-2 text-ink font-medium">
                 <Archive className="h-3.5 w-3.5 text-accent" />
-                Client-Side ZIP
+                Background Worker ZIP
               </div>
               <p className="text-ink-muted leading-relaxed">
-                Bundle up to 50 tracks into a single clean ZIP archive directly
-                in your browser with 2 concurrent streams.
+                Keeps downloading in a Web Worker &amp; saves progress to
+                IndexedDB while you switch tabs or apps.
               </p>
             </div>
             <div className="rounded-xl border border-hairline bg-surface-1/70 p-4 space-y-1.5">
@@ -824,9 +1077,9 @@ export function ListenStudio() {
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="truncate font-medium text-ink">
                   {packingZip
-                    ? "Packing ZIP archive..."
+                    ? "Packing ZIP archive in background..."
                     : batchRunning
-                      ? `Downloading ${batchProgress.done} / ${selectedTracks.length} songs`
+                      ? `Downloading ${batchProgress.done} / ${selectedTracks.length} songs (background active)`
                       : `${selectedTracks.length} song${selectedTracks.length === 1 ? "" : "s"} selected`}
                 </span>
                 {batchRunning && (
@@ -845,9 +1098,9 @@ export function ListenStudio() {
                 </div>
               ) : (
                 <p className="truncate text-[11px] text-ink-muted">
-                  {lastZipMeta?.nativeFallbackUsed
-                    ? "Saved using native M4A/WebM fallback (configure COBALT_INSTANCES for transcoded MP3)."
-                    : `MP3 ${quality}kbps target · 2 concurrent · auto-retry on failure`}
+                  {pendingZip?.nativeFallbackUsed
+                    ? "Saved using native M4A/WebM fallback · safe to switch apps while downloading"
+                    : `MP3 ${quality}kbps target · background worker + IndexedDB resume`}
                 </p>
               )}
             </div>
