@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { assertSafeExternalUrl, safeFetchExternal } from "../net-safety";
 import type { AudioProvider, AudioQuality } from "../types";
 
@@ -11,6 +12,7 @@ export interface ResolvedAudioStream {
 }
 
 const PROVIDER_TIMEOUT_MS = 8_000;
+const DEFAULT_RAPIDAPI_HOST = "youtube-mp36.p.rapidapi.com";
 
 const DEFAULT_PIPED_INSTANCES = [
   "https://api.piped.private.coffee",
@@ -35,6 +37,58 @@ export function parseInstanceList(raw?: string): string[] {
         return false;
       }
     });
+}
+
+/**
+ * Accept either a raw browser `Cookie` header ("SAPISID=...; SID=...")
+ * or a Netscape `cookies.txt` export (tab-separated lines).
+ */
+export function parseCookiesInput(raw?: string): string {
+  if (!raw) return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+
+  // Detect Netscape cookies.txt format (lines with 7 tab-separated columns).
+  if (trimmed.includes("\t")) {
+    const pairs: string[] = [];
+    for (const line of trimmed.split(/\r?\n/)) {
+      const l = line.trim();
+      if (!l || (l.startsWith("#") && !l.startsWith("#HttpOnly_"))) continue;
+      const cleanLine = l.replace(/^#HttpOnly_/, "");
+      const cols = cleanLine.split("\t");
+      if (cols.length >= 7) {
+        const domain = cols[0].toLowerCase();
+        const name = cols[5].trim();
+        const value = cols[6].trim();
+        if (
+          name &&
+          value &&
+          (domain.includes("youtube.com") || domain.includes("google.com"))
+        ) {
+          pairs.push(`${name}=${value}`);
+        }
+      }
+    }
+    if (pairs.length > 0) return pairs.join("; ");
+  }
+
+  return trimmed.replace(/[\r\n]+/g, "; ");
+}
+
+export function buildSapisidHash(
+  cookieHeader: string,
+  origin = "https://www.youtube.com",
+  timestampSec = Math.floor(Date.now() / 1000)
+): string | null {
+  const match = cookieHeader.match(
+    /(?:^|;\s*)(?:__Secure-3PAPISID|SAPISID|__Secure-1PAPISID)=([^;\s]+)/
+  );
+  if (!match?.[1]) return null;
+  const sapisid = match[1];
+  const digest = createHash("sha1")
+    .update(`${timestampSec} ${sapisid} ${origin}`)
+    .digest("hex");
+  return `SAPISIDHASH ${timestampSec}_${digest}`;
 }
 
 function qualityTargetBps(quality: AudioQuality): number {
@@ -153,12 +207,91 @@ async function* yieldCobalt(
   }
 }
 
+async function* yieldRapidApi(
+  videoId: string,
+  errors: string[]
+): AsyncGenerator<ResolvedAudioStream> {
+  const apiKey = process.env.RAPIDAPI_KEY?.trim();
+  if (!apiKey) return;
+
+  const rawHost = (process.env.RAPIDAPI_HOST?.trim() || DEFAULT_RAPIDAPI_HOST)
+    .replace(/^https?:\/\//i, "")
+    .replace(/\/.*$/, "")
+    .toLowerCase();
+
+  // Lock RapidAPI key transmission strictly to RapidAPI domains.
+  if (!rawHost.endsWith(".rapidapi.com")) {
+    errors.push("rapidapi: RAPIDAPI_HOST must end with .rapidapi.com");
+    return;
+  }
+
+  const endpoint = `https://${rawHost}/dl?id=${encodeURIComponent(videoId)}`;
+
+  // youtube-mp36 may return status "processing" briefly on first conversion; poll up to 3 times.
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const res = await safeFetchExternal(endpoint, {
+        headers: {
+          "x-rapidapi-key": apiKey,
+          "x-rapidapi-host": rawHost,
+          Accept: "application/json",
+        },
+        maxRedirects: 0,
+        connectTimeoutMs: PROVIDER_TIMEOUT_MS,
+      });
+
+      if (!res.ok) {
+        errors.push(`rapidapi(${rawHost}): HTTP ${res.status}`);
+        return;
+      }
+
+      const data = (await res.json()) as {
+        status?: string;
+        link?: string;
+        filesize?: number;
+        msg?: string;
+      };
+
+      if (data.status === "ok" && data.link) {
+        assertSafeExternalUrl(data.link);
+        yield {
+          url: data.link,
+          provider: "rapidapi",
+          format: "mp3",
+          mimeType: "audio/mpeg",
+          sizeBytes:
+            typeof data.filesize === "number" && data.filesize > 0
+              ? data.filesize
+              : undefined,
+        };
+        return;
+      }
+
+      if (data.status === "processing" && attempt < 3) {
+        await new Promise((r) => setTimeout(r, 1500));
+        continue;
+      }
+
+      errors.push(
+        `rapidapi(${rawHost}): ${data.msg || data.status || "no download link"}`
+      );
+      return;
+    } catch (err) {
+      errors.push(
+        `rapidapi(${rawHost}): ${err instanceof Error ? err.message : "failed"}`
+      );
+      return;
+    }
+  }
+}
+
 const INNERTUBE_CLIENTS = [
   {
     name: "ANDROID_VR",
     version: "1.60.19",
     ua: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
     extra: { androidSdkVersion: 32, osName: "Android", osVersion: "12" },
+    supportsCookies: false,
   },
   {
     name: "IOS",
@@ -170,6 +303,21 @@ const INNERTUBE_CLIENTS = [
       osName: "iPhone",
       osVersion: "18.3.2.22D82",
     },
+    supportsCookies: false,
+  },
+  {
+    name: "TVHTML5",
+    version: "7.20250101.19.00",
+    ua: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+    extra: {},
+    supportsCookies: true,
+  },
+  {
+    name: "WEB_CREATOR",
+    version: "1.20250101.00.00",
+    ua: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    extra: {},
+    supportsCookies: true,
   },
 ] as const;
 
@@ -178,16 +326,35 @@ async function* yieldInnerTube(
   quality: AudioQuality,
   errors: string[]
 ): AsyncGenerator<ResolvedAudioStream> {
-  for (const client of INNERTUBE_CLIENTS) {
+  const cookieHeader = parseCookiesInput(process.env.YOUTUBE_COOKIES);
+  const authHeader = cookieHeader ? buildSapisidHash(cookieHeader) : null;
+
+  // When cookies are configured, try cookie-authenticated clients first so datacenter IPs pass bot checks.
+  const orderedClients = cookieHeader
+    ? [
+        ...INNERTUBE_CLIENTS.filter((c) => c.supportsCookies),
+        ...INNERTUBE_CLIENTS.filter((c) => !c.supportsCookies),
+      ]
+    : INNERTUBE_CLIENTS.filter((c) => !c.supportsCookies);
+
+  for (const client of orderedClients) {
     try {
+      const reqHeaders: Record<string, string> = {
+        "Content-Type": "application/json",
+        "User-Agent": client.ua,
+      };
+      if (cookieHeader && client.supportsCookies) {
+        reqHeaders.Cookie = cookieHeader;
+        reqHeaders.Origin = "https://www.youtube.com";
+        reqHeaders["X-Origin"] = "https://www.youtube.com";
+        if (authHeader) reqHeaders.Authorization = authHeader;
+      }
+
       const res = await fetch(
         "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
         {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "User-Agent": client.ua,
-          },
+          headers: reqHeaders,
           body: JSON.stringify({
             context: {
               client: {
@@ -356,9 +523,12 @@ async function* yieldInvidious(
 }
 
 /**
- * Lazily yield audio stream candidates across all providers in priority order.
- * Callers stop iterating as soon as an upstream stream opens cleanly (HTTP 200),
- * while 403/5xx stream failures seamlessly fall through to later clients and providers.
+ * Lazily yield audio stream candidates across all providers in priority order:
+ * 1. Env-configured Cobalt instances (transcoded MP3)
+ * 2. RapidAPI YouTube-to-MP3 (when RAPIDAPI_KEY is configured — true MP3, bypasses AWS IP blocks)
+ * 3. YouTube InnerTube (cookie-authenticated TVHTML5/WEB_CREATOR when YOUTUBE_COOKIES is set, else ANDROID_VR/IOS)
+ * 4. Piped API fallback
+ * 5. Invidious API fallback
  */
 export async function* yieldAudioCandidates(
   videoId: string,
@@ -366,6 +536,7 @@ export async function* yieldAudioCandidates(
   errors: string[] = []
 ): AsyncGenerator<ResolvedAudioStream> {
   yield* yieldCobalt(videoId, quality, errors);
+  yield* yieldRapidApi(videoId, errors);
   yield* yieldInnerTube(videoId, quality, errors);
   yield* yieldPiped(videoId, quality, errors);
   yield* yieldInvidious(videoId, quality, errors);

@@ -28,7 +28,10 @@ Open `http://localhost:3000`.
 
 | Variable | Purpose |
 |---|---|
-| `COBALT_INSTANCES` | Comma-separated HTTPS Cobalt API URLs tried first for transcoded MP3s (recommended on Vercel if AWS IPs get challenged by YouTube) |
+| `RAPIDAPI_KEY` | **Recommended on Vercel:** Free-tier RapidAPI key for [`youtube-mp36`](https://rapidapi.com/ytjar/api/youtube-mp36) — delivers true MP3s with ID3 tags & bypasses AWS IP blocks |
+| `RAPIDAPI_HOST` | Optional RapidAPI host override (defaults to `youtube-mp36.p.rapidapi.com`) |
+| `YOUTUBE_COOKIES` | **100% free alternative on Vercel:** Raw `Cookie` header or Netscape `cookies.txt` from a throwaway YouTube account (authenticates InnerTube with `SAPISIDHASH`) |
+| `COBALT_INSTANCES` | Comma-separated HTTPS Cobalt API URLs tried first for transcoded MP3s |
 | `COBALT_API_KEY` | Optional `Api-Key` header if your Cobalt instance requires authentication |
 | `PIPED_INSTANCES` | Optional comma-separated Piped API fallback URLs |
 | `INVIDIOUS_INSTANCES` | Optional comma-separated Invidious API fallback URLs |

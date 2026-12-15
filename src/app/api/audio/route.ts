@@ -104,7 +104,7 @@ export async function GET(request: Request) {
     return NextResponse.json(
       {
         error: detail
-          ? `All audio providers failed (${detail}). Configure COBALT_INSTANCES in Vercel if datacenter IPs are blocked.`
+          ? `All audio providers failed (${detail}). Set RAPIDAPI_KEY, YOUTUBE_COOKIES, or COBALT_INSTANCES in Vercel Environment Variables.`
           : `Upstream audio fetch failed (HTTP ${lastStatus}) via ${lastProvider}.`,
       },
       { status: 502 }

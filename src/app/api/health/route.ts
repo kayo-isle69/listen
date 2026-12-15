@@ -9,6 +9,8 @@ export async function GET() {
     config: {
       customCobaltInstances: Boolean(process.env.COBALT_INSTANCES?.trim()),
       cobaltApiKey: Boolean(process.env.COBALT_API_KEY?.trim()),
+      rapidApiKey: Boolean(process.env.RAPIDAPI_KEY?.trim()),
+      youtubeCookies: Boolean(process.env.YOUTUBE_COOKIES?.trim()),
       youtubeApiKey: Boolean(process.env.YOUTUBE_API_KEY?.trim()),
       spotifyApiCredentials: Boolean(
         process.env.SPOTIFY_CLIENT_ID?.trim() &&

@@ -5,7 +5,11 @@ import {
   isAllowedCoverUrl,
   isBlockedIpAddress,
 } from "../src/lib/net-safety";
-import { parseInstanceList } from "../src/lib/audio/providers";
+import {
+  buildSapisidHash,
+  parseCookiesInput,
+  parseInstanceList,
+} from "../src/lib/audio/providers";
 
 // 1. SSRF / private host rejections
 for (const bad of [
@@ -75,5 +79,20 @@ for (const ip of [
 for (const pub of ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"]) {
   assert.equal(isBlockedIpAddress(pub), false, `Should allow public IP: ${pub}`);
 }
+
+// 6. YouTube cookies parser (raw header & Netscape cookies.txt) + SAPISIDHASH
+assert.equal(
+  parseCookiesInput("SID=abc; SAPISID=xyz123"),
+  "SID=abc; SAPISID=xyz123"
+);
+const netscape = [
+  "# Netscape HTTP Cookie File",
+  ".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\txyz123",
+  ".example.com\tTRUE\t/\tTRUE\t0\tOTHER\tignored",
+  "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc",
+].join("\n");
+assert.equal(parseCookiesInput(netscape), "SAPISID=xyz123; SID=abc");
+const hash = buildSapisidHash("SID=abc; SAPISID=xyz123", "https://www.youtube.com", 1700000000);
+assert.ok(hash && /^SAPISIDHASH 1700000000_[0-9a-f]{40}$/.test(hash));
 
 console.log("Phase 3 unit assertions OK.");

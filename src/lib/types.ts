@@ -4,7 +4,12 @@ export type SourcePlatform = "youtube" | "spotify";
 
 export type AudioQuality = "128" | "256" | "320";
 
-export type AudioProvider = "cobalt" | "piped" | "invidious" | "innertube";
+export type AudioProvider =
+  | "cobalt"
+  | "rapidapi"
+  | "piped"
+  | "invidious"
+  | "innertube";
 
 export type ParsedUrl =
   | {
