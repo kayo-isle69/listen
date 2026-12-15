@@ -1,5 +1,5 @@
-import { ListenStudio } from "@/components/listen-studio";
+import { LandingPage } from "@/components/landing-page";
 
 export default function Home() {
-  return <ListenStudio />;
+  return <LandingPage />;
 }

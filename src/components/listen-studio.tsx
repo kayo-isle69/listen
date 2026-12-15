@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   AlertCircle,
   Archive,
@@ -28,9 +28,11 @@ import {
 } from "@/lib/client/bg-db";
 import {
   BackgroundKeepAlive,
-  notifyBackgroundComplete,
+  isRunningInAndroidApp,
+  notifyWithSound,
   saveBytesSmart,
 } from "@/lib/client/bg-keepalive";
+import Link from "next/link";
 import type {
   WorkerInboundMessage,
   WorkerOutboundMessage,
@@ -68,6 +70,12 @@ export function ListenStudio() {
 
   const [batchRunning, setBatchRunning] = useState(false);
   const [packingZip, setPackingZip] = useState(false);
+  const [overallPct, setOverallPct] = useState(0);
+  const inAndroidApp = useSyncExternalStore(
+    () => () => {},
+    () => isRunningInAndroidApp(),
+    () => false
+  );
   const [batchNotice, setBatchNotice] = useState<string | null>(null);
   const [pendingZip, setPendingZip] = useState<StoredPendingZip | null>(null);
   const [resumableJob, setResumableJob] = useState<StoredBatchJob | null>(null);
@@ -110,10 +118,12 @@ export function ListenStudio() {
     })();
 
     const onVisChange = () => {
-      if (
-        document.visibilityState === "visible" &&
-        pendingAutoSaveRef.current
-      ) {
+      const hidden = document.visibilityState === "hidden";
+      if (workerRef.current) {
+        const visMsg: WorkerInboundMessage = { type: "visibility", hidden };
+        workerRef.current.postMessage(visMsg);
+      }
+      if (!hidden && pendingAutoSaveRef.current) {
         const ready = pendingAutoSaveRef.current;
         pendingAutoSaveRef.current = null;
         saveBytesSmart(
@@ -123,11 +133,19 @@ export function ListenStudio() {
         );
       }
     };
+    const onOnline = () => {
+      if (workerRef.current) {
+        const msg: WorkerInboundMessage = { type: "online" };
+        workerRef.current.postMessage(msg);
+      }
+    };
     document.addEventListener("visibilitychange", onVisChange);
+    window.addEventListener("online", onOnline);
 
     return () => {
       mounted = false;
       document.removeEventListener("visibilitychange", onVisChange);
+      window.removeEventListener("online", onOnline);
       workerRef.current?.terminate();
       workerRef.current = null;
       keepAlive.dispose();
@@ -294,23 +312,36 @@ export function ListenStudio() {
     }
 
     setBatchNotice(null);
-    void keepAliveRef.current?.start(track.title, track.artist || "Listen");
+    void keepAliveRef.current?.start(
+      `Downloading · 0%`,
+      track.title || "Listen",
+      0
+    );
     try {
       const file = await downloadTrackFile(track, quality, {
         collectionTitle: result?.collectionTitle,
-        onProgress: (state) =>
-          setTrackStates((prev) => ({ ...prev, [track.id]: state })),
+        onProgress: (state) => {
+          setTrackStates((prev) => ({ ...prev, [track.id]: state }));
+          keepAliveRef.current?.updateProgress(
+            state.percent,
+            `Downloading · ${state.percent}%`,
+            track.title || "Listen"
+          );
+        },
       });
       saveBytesSmart(file.bytes, file.filename, file.mimeType);
+      notifyWithSound("Song Saved", file.filename, false);
     } catch (err) {
+      const msg = err instanceof Error ? err.message : "Download failed.";
       setTrackStates((prev) => ({
         ...prev,
         [track.id]: {
           phase: "failed",
           percent: 0,
-          error: err instanceof Error ? err.message : "Download failed.",
+          error: msg,
         },
       }));
+      notifyWithSound(`Song failed: ${track.title}`, msg, true);
     } finally {
       if (!batchRunning) {
         keepAliveRef.current?.stop();
@@ -332,6 +363,7 @@ export function ListenStudio() {
     const runId = ++activeRunIdRef.current;
     setBatchRunning(true);
     setPackingZip(false);
+    setOverallPct(0);
     setBatchNotice(null);
     setResumableJob(null);
     pendingAutoSaveRef.current = null;
@@ -362,8 +394,9 @@ export function ListenStudio() {
     }
 
     await keepAliveRef.current?.start(
-      `Downloading 0 / ${batch.length}`,
-      collectionTitle || "Listen"
+      "Downloading · 0%",
+      collectionTitle || "Listen",
+      0
     );
 
     const worker = new Worker(
@@ -372,31 +405,47 @@ export function ListenStudio() {
     );
     workerRef.current = worker;
 
-    const completedSet = new Set<string>();
+    // Sync initial visibility state with worker.
+    worker.postMessage({
+      type: "visibility",
+      hidden: document.visibilityState === "hidden",
+    } satisfies WorkerInboundMessage);
 
     worker.onmessage = async (event: MessageEvent<WorkerOutboundMessage>) => {
       if (activeRunIdRef.current !== runId) return;
       const msg = event.data;
 
+      if (msg.type === "overall-progress") {
+        // Update native Android notification / MediaSession immediately without waiting on React.
+        keepAliveRef.current?.updateProgress(
+          msg.percent,
+          msg.title,
+          msg.subtitle
+        );
+        setOverallPct(msg.percent);
+        return;
+      }
+
       if (msg.type === "track-progress") {
         setTrackStates((prev) => ({ ...prev, [msg.trackId]: msg.state }));
-        if (msg.state.phase === "done" || msg.state.phase === "failed") {
-          if (!completedSet.has(msg.trackId)) {
-            completedSet.add(msg.trackId);
-            batchMetaRef.current.done = completedSet.size;
-            keepAliveRef.current?.updateProgress(
-              `Downloading ${completedSet.size} / ${batch.length}`,
-              batchMetaRef.current.title
-            );
-          }
-        }
+        return;
+      }
+
+      if (msg.type === "track-failed") {
+        notifyWithSound(
+          `Song failed: ${msg.title}`,
+          msg.error || "Could not download this song.",
+          true
+        );
         return;
       }
 
       if (msg.type === "packing") {
         setPackingZip(true);
+        setOverallPct(99);
         keepAliveRef.current?.updateProgress(
-          `Packing ${msg.count} songs into ZIP...`,
+          99,
+          "Packing ZIP · 99%",
           batchMetaRef.current.title
         );
         return;
@@ -407,6 +456,7 @@ export function ListenStudio() {
         if (workerRef.current === worker) workerRef.current = null;
         setPackingZip(false);
         setBatchRunning(false);
+        setOverallPct(100);
         keepAliveRef.current?.stop();
 
         const storedZip = await getPendingZip().catch(() => null);
@@ -414,23 +464,31 @@ export function ListenStudio() {
 
         if (storedZip) {
           setPendingZip(storedZip);
-          if (document.visibilityState === "visible") {
+          if (
+            document.visibilityState === "visible" ||
+            isRunningInAndroidApp()
+          ) {
             saveBytesSmart(
               new Uint8Array(storedZip.bytes),
               storedZip.filename,
               "application/zip"
             );
           } else {
-            // Browser is in the background: queue auto-save for the instant the user returns + notify.
             pendingAutoSaveRef.current = storedZip;
-            void notifyBackgroundComplete(
-              "Listen — ZIP Ready",
-              `${msg.count} song${msg.count === 1 ? "" : "s"} packed into ${msg.filename}. Open Listen to save.`
-            );
           }
         }
 
         const totalFailed = msg.failedCount + overflowCount;
+        notifyWithSound(
+          totalFailed > 0
+            ? `Playlist Finished (${msg.count} saved, ${totalFailed} failed)`
+            : `Playlist Complete · ${msg.count} song${msg.count === 1 ? "" : "s"}`,
+          isRunningInAndroidApp()
+            ? `Saved ${msg.filename} to Downloads/Listen`
+            : `${msg.filename} is ready to save.`,
+          false
+        );
+
         if (msg.budgetReached) {
           setBatchNotice(
             `Browser 250 MB ZIP cap reached: packed ${msg.count} songs into ${msg.filename}. Click Retry Failed for the rest.`
@@ -452,6 +510,7 @@ export function ListenStudio() {
         if (workerRef.current === worker) workerRef.current = null;
         setPackingZip(false);
         setBatchRunning(false);
+        setOverallPct(0);
         keepAliveRef.current?.stop();
         setBatchNotice("Batch download cancelled.");
         return;
@@ -462,8 +521,10 @@ export function ListenStudio() {
         if (workerRef.current === worker) workerRef.current = null;
         setPackingZip(false);
         setBatchRunning(false);
+        setOverallPct(0);
         keepAliveRef.current?.stop();
         setBatchNotice(msg.message);
+        notifyWithSound("Playlist Download Failed", msg.message, true);
       }
     };
 
@@ -581,11 +642,16 @@ export function ListenStudio() {
             </div>
           </div>
 
-          <div className="hidden sm:flex items-center gap-2 text-[11px] font-mono text-ink-secondary">
-            <span className="rounded-full border border-hairline bg-surface-1 px-2.5 py-1">
-              Background Worker
-            </span>
-            <span className="rounded-full border border-hairline bg-surface-1 px-2.5 py-1 text-accent">
+          <div className="flex items-center gap-2 text-[11px] font-mono text-ink-secondary">
+            {!inAndroidApp && (
+              <Link
+                href="/"
+                className="rounded-full border border-hairline bg-surface-1 px-3 py-1 hover:border-hairline-strong hover:text-ink transition-colors"
+              >
+                Home / APK
+              </Link>
+            )}
+            <span className="hidden sm:inline-flex rounded-full border border-hairline bg-surface-1 px-2.5 py-1 text-accent">
               Browser ZIP
             </span>
           </div>
@@ -1077,14 +1143,14 @@ export function ListenStudio() {
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="truncate font-medium text-ink">
                   {packingZip
-                    ? "Packing ZIP archive in background..."
+                    ? "Packing ZIP archive..."
                     : batchRunning
-                      ? `Downloading ${batchProgress.done} / ${selectedTracks.length} songs (background active)`
+                      ? `Downloading · ${Math.max(overallPct, batchProgress.pct)}%`
                       : `${selectedTracks.length} song${selectedTracks.length === 1 ? "" : "s"} selected`}
                 </span>
                 {batchRunning && (
                   <span className="font-mono text-accent tabular-nums">
-                    {batchProgress.pct}%
+                    {Math.max(overallPct, batchProgress.pct)}%
                   </span>
                 )}
               </div>
@@ -1093,7 +1159,9 @@ export function ListenStudio() {
                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-3">
                   <div
                     className="h-full rounded-full bg-accent transition-all duration-200"
-                    style={{ width: `${Math.max(4, batchProgress.pct)}%` }}
+                    style={{
+                      width: `${Math.max(4, Math.max(overallPct, batchProgress.pct))}%`,
+                    }}
                   />
                 </div>
               ) : (

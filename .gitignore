@@ -39,6 +39,7 @@ yarn-error.log*
 /android/.gradle/
 /android/build/
 /android/app/build/
+/listen-android-apk/
 
 # vercel
 .vercel

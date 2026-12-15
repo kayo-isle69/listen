@@ -30,10 +30,25 @@ export type WorkerInboundMessage =
       collectionTitle: string;
       resume?: boolean;
     }
+  | { type: "visibility"; hidden: boolean }
+  | { type: "online" }
   | { type: "cancel" };
 
 export type WorkerOutboundMessage =
   | { type: "track-progress"; trackId: string; state: TrackProgressState }
+  | {
+      type: "overall-progress";
+      percent: number;
+      title: string;
+      subtitle: string;
+    }
+  | {
+      type: "track-failed";
+      trackId: string;
+      title: string;
+      artist: string;
+      error: string;
+    }
   | { type: "packing"; count: number }
   | {
       type: "complete";
@@ -47,9 +62,56 @@ export type WorkerOutboundMessage =
   | { type: "error"; message: string };
 
 let activeController: AbortController | null = null;
+let pageHidden = false;
+const resumeWaiters = new Set<() => void>();
 
 function post(msg: WorkerOutboundMessage) {
   self.postMessage(msg);
+}
+
+function wakeResumeWaiters() {
+  for (const resolve of resumeWaiters) {
+    resolve();
+  }
+  resumeWaiters.clear();
+}
+
+function isNetworkSuspendError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = err.message.toLowerCase();
+  return (
+    err.name === "TypeError" ||
+    msg.includes("failed to fetch") ||
+    msg.includes("networkerror") ||
+    msg.includes("network request failed") ||
+    msg.includes("load failed") ||
+    msg.includes("internet disconnected")
+  );
+}
+
+/**
+ * Wait until either the tab becomes visible/online again OR `maxWaitMs` elapses,
+ * so mobile browsers that suspend sockets in the background don't burn track retries.
+ */
+function waitForResumeOrTimeout(
+  maxWaitMs: number,
+  signal: AbortSignal
+): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const done = () => {
+      clearTimeout(timer);
+      resumeWaiters.delete(done);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, maxWaitMs);
+    resumeWaiters.add(done);
+    signal.addEventListener("abort", done, { once: true });
+  });
 }
 
 async function runWorkerBatch(
@@ -71,8 +133,35 @@ async function runWorkerBatch(
     const existingById = new Map(existingTracks.map((t) => [t.trackId, t]));
     const completedIds = new Set<string>();
     const failedMap: Record<string, string> = {};
+    const trackPercents = new Map<string, number>();
     let retainedBytes = 0;
     let budgetReached = false;
+    let lastReportedPct = -1;
+    let lastReportTime = 0;
+
+    const emitOverallProgress = (force = false) => {
+      if (ac.signal.aborted || tracks.length === 0) return;
+      let sum = 0;
+      for (const t of tracks) {
+        sum += trackPercents.get(t.id) ?? 0;
+      }
+      const pct = Math.min(99, Math.max(0, Math.round(sum / tracks.length)));
+      const now = Date.now();
+      if (
+        force ||
+        (pct !== lastReportedPct &&
+          (Math.abs(pct - lastReportedPct) >= 2 || now - lastReportTime >= 500))
+      ) {
+        lastReportedPct = pct;
+        lastReportTime = now;
+        post({
+          type: "overall-progress",
+          percent: pct,
+          title: `Downloading · ${pct}%`,
+          subtitle: collectionTitle || "Listen",
+        });
+      }
+    };
 
     const pendingIndices: number[] = [];
     for (let i = 0; i < tracks.length; i++) {
@@ -80,6 +169,7 @@ async function runWorkerBatch(
       const cached = existingById.get(t.id);
       if (cached) {
         completedIds.add(t.id);
+        trackPercents.set(t.id, 100);
         retainedBytes += cached.bytes.byteLength;
         post({
           type: "track-progress",
@@ -92,6 +182,7 @@ async function runWorkerBatch(
           },
         });
       } else {
+        trackPercents.set(t.id, 0);
         pendingIndices.push(i);
       }
     }
@@ -110,6 +201,7 @@ async function runWorkerBatch(
     };
 
     await persistJob();
+    emitOverallProgress(true);
 
     let cursor = 0;
     const workerCount = Math.min(
@@ -125,9 +217,10 @@ async function runWorkerBatch(
 
         let lastError = "Download failed.";
         let downloaded = null;
+        let serverFailures = 0;
+        let bgSuspendRetries = 0;
 
-        for (let attempt = 0; attempt < 2; attempt++) {
-          if (ac.signal.aborted || budgetReached) return;
+        while (!ac.signal.aborted && !budgetReached) {
           try {
             downloaded = await downloadTrackFile(track, quality, {
               index: myIndex,
@@ -135,18 +228,48 @@ async function runWorkerBatch(
               collectionTitle,
               signal: ac.signal,
               onProgress: (state) => {
-                if (!ac.signal.aborted) {
-                  post({ type: "track-progress", trackId: track.id, state });
-                }
+                if (ac.signal.aborted) return;
+                trackPercents.set(track.id, state.percent);
+                post({ type: "track-progress", trackId: track.id, state });
+                emitOverallProgress(state.phase === "done");
               },
             });
             break;
           } catch (err) {
             if (ac.signal.aborted) return;
             lastError = err instanceof Error ? err.message : "Download failed.";
-            if (attempt === 0) {
-              await new Promise((r) => setTimeout(r, 600));
+
+            // Mobile browsers suspend active sockets when switching apps ("Failed to fetch").
+            // Wait for the tab/network to resume instead of immediately marking the song failed.
+            if (isNetworkSuspendError(err)) {
+              if (pageHidden && bgSuspendRetries < 60) {
+                bgSuspendRetries++;
+                post({
+                  type: "track-progress",
+                  trackId: track.id,
+                  state: {
+                    phase: "downloading",
+                    percent: Math.max(5, trackPercents.get(track.id) ?? 5),
+                  },
+                });
+                await waitForResumeOrTimeout(5_000, ac.signal);
+                continue;
+              }
+              if (serverFailures < 3) {
+                serverFailures++;
+                await waitForResumeOrTimeout(1_200 * serverFailures, ac.signal);
+                continue;
+              }
+              break;
             }
+
+            // Server/provider errors: retry up to 2 times with short backoff.
+            if (serverFailures < 2) {
+              serverFailures++;
+              await waitForResumeOrTimeout(800 * serverFailures, ac.signal);
+              continue;
+            }
+            break;
           }
         }
 
@@ -161,17 +284,29 @@ async function runWorkerBatch(
             const msg =
               "ZIP memory limit (250 MB) reached — download remaining tracks in a second batch.";
             failedMap[track.id] = msg;
+            trackPercents.set(track.id, 100);
             post({
               type: "track-progress",
               trackId: track.id,
               state: { phase: "failed", percent: 0, error: msg },
             });
+            post({
+              type: "track-failed",
+              trackId: track.id,
+              title: track.title,
+              artist: track.artist,
+              error: msg,
+            });
+            emitOverallProgress(true);
             await persistJob();
             return;
           }
 
           retainedBytes += downloaded.bytes.byteLength;
           completedIds.add(track.id);
+          trackPercents.set(track.id, 100);
+          emitOverallProgress(true);
+
           const buf = downloaded.bytes.buffer.slice(
             downloaded.bytes.byteOffset,
             downloaded.bytes.byteOffset + downloaded.bytes.byteLength
@@ -189,11 +324,20 @@ async function runWorkerBatch(
           await persistJob();
         } else {
           failedMap[track.id] = lastError;
+          trackPercents.set(track.id, 100);
           post({
             type: "track-progress",
             trackId: track.id,
             state: { phase: "failed", percent: 0, error: lastError },
           });
+          post({
+            type: "track-failed",
+            trackId: track.id,
+            title: track.title,
+            artist: track.artist,
+            error: lastError,
+          });
+          emitOverallProgress(true);
           await persistJob();
         }
       }
@@ -211,7 +355,6 @@ async function runWorkerBatch(
     }
 
     const stored = await getAllStoredTracks();
-    // Preserve playlist ordering inside the ZIP.
     const orderMap = new Map(tracks.map((t, idx) => [t.id, idx]));
     const ordered = stored
       .filter((s) => orderMap.has(s.trackId))
@@ -230,6 +373,13 @@ async function runWorkerBatch(
     }
 
     post({ type: "packing", count: ordered.length });
+    post({
+      type: "overall-progress",
+      percent: 99,
+      title: "Packing ZIP · 99%",
+      subtitle: collectionTitle || "Listen",
+    });
+
     const zipBytes = await packFilesToZip(
       ordered.map((f) => ({
         filename: f.filename,
@@ -296,6 +446,16 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
   const msg = event.data;
   if (msg.type === "cancel") {
     activeController?.abort();
+    wakeResumeWaiters();
+    return;
+  }
+  if (msg.type === "visibility") {
+    pageHidden = msg.hidden;
+    if (!msg.hidden) wakeResumeWaiters();
+    return;
+  }
+  if (msg.type === "online") {
+    wakeResumeWaiters();
     return;
   }
   if (msg.type === "start") {

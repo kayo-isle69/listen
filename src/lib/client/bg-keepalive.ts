@@ -6,7 +6,14 @@
  */
 
 interface AndroidListenBridge {
-  setDownloading?: (active: boolean, title: string, subtitle: string) => void;
+  setDownloading?: (
+    active: boolean,
+    percent: number,
+    title: string,
+    subtitle: string
+  ) => void;
+  updateProgress?: (percent: number, title: string, subtitle: string) => void;
+  notifyAlert?: (title: string, body: string, isError: boolean) => void;
   beginFileSave?: (id: string, filename: string, mimeType: string) => boolean;
   appendFileChunk?: (id: string, base64Chunk: string) => boolean;
   finishFileSave?: (id: string) => boolean;
@@ -23,10 +30,14 @@ export function getAndroidBridge(): AndroidListenBridge | null {
   return window.AndroidListen ?? null;
 }
 
+export function isRunningInAndroidApp(): boolean {
+  return getAndroidBridge() !== null;
+}
+
 /** Generate a tiny 1-second silent 8kHz mono PCM WAV Blob URL (zero network requests). */
 function createSilentWavUrl(): string {
   const sampleRate = 8000;
-  const numSamples = sampleRate; // 1 second of silence
+  const numSamples = sampleRate;
   const dataSize = numSamples * 2;
   const buf = new ArrayBuffer(44 + dataSize);
   const view = new DataView(buf);
@@ -38,8 +49,8 @@ function createSilentWavUrl(): string {
   writeStr(8, "WAVE");
   writeStr(12, "fmt ");
   view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true); // PCM
-  view.setUint16(22, 1, true); // mono
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
   view.setUint32(24, sampleRate, true);
   view.setUint32(28, sampleRate * 2, true);
   view.setUint16(32, 2, true);
@@ -49,6 +60,35 @@ function createSilentWavUrl(): string {
   return URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
 }
 
+function playBrowserChime(isError: boolean): void {
+  if (typeof window === "undefined") return;
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext })
+        .webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(isError ? 330 : 660, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(
+      isError ? 220 : 880,
+      ctx.currentTime + 0.16
+    );
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.26);
+    setTimeout(() => void ctx.close().catch(() => {}), 400);
+  } catch {
+    // AudioContext may be blocked if tab is backgrounded; ignore cleanly.
+  }
+}
+
 export class BackgroundKeepAlive {
   private audioEl: HTMLAudioElement | null = null;
   private audioUrl: string | null = null;
@@ -56,11 +96,11 @@ export class BackgroundKeepAlive {
   private active = false;
   private onVisChange: (() => void) | null = null;
 
-  async start(title: string, subtitle: string): Promise<void> {
+  async start(title: string, subtitle: string, percent = 0): Promise<void> {
     this.active = true;
 
     // 1. Native Android APK foreground service (if inside the Android app)
-    getAndroidBridge()?.setDownloading?.(true, title, subtitle);
+    getAndroidBridge()?.setDownloading?.(true, percent, title, subtitle);
 
     // 2. Silent looping audio + MediaSession so mobile browsers keep the tab & worker alive
     if (typeof document !== "undefined") {
@@ -92,15 +132,20 @@ export class BackgroundKeepAlive {
     }
   }
 
-  updateProgress(title: string, subtitle: string): void {
+  updateProgress(percent: number, title: string, subtitle: string): void {
     if (!this.active) return;
-    getAndroidBridge()?.setDownloading?.(true, title, subtitle);
+    const bridge = getAndroidBridge();
+    if (bridge?.updateProgress) {
+      bridge.updateProgress(percent, title, subtitle);
+    } else {
+      bridge?.setDownloading?.(true, percent, title, subtitle);
+    }
     this.updateMediaSession(title, subtitle);
   }
 
   stop(): void {
     this.active = false;
-    getAndroidBridge()?.setDownloading?.(false, "", "");
+    getAndroidBridge()?.setDownloading?.(false, 0, "", "");
 
     if (this.audioEl) {
       this.audioEl.pause();
@@ -165,6 +210,40 @@ export class BackgroundKeepAlive {
 }
 
 /**
+ * Send a sound notification (native Android high-importance sound notification inside APK,
+ * or Web Notification + chime in regular browsers).
+ */
+export function notifyWithSound(
+  title: string,
+  body: string,
+  isError = false
+): void {
+  const bridge = getAndroidBridge();
+  if (bridge?.notifyAlert) {
+    bridge.notifyAlert(title, body, isError);
+    return;
+  }
+
+  playBrowserChime(isError);
+
+  if (
+    typeof window !== "undefined" &&
+    "Notification" in window &&
+    Notification.permission === "granted"
+  ) {
+    try {
+      new Notification(title, {
+        body,
+        icon: "/icon.svg",
+        silent: false,
+      });
+    } catch {
+      // Some mobile browsers restrict direct Notification constructor; ignore.
+    }
+  }
+}
+
+/**
  * Save bytes natively inside the Android APK (chunked over JS bridge to avoid Binder 1 MB cap)
  * or fall back to standard browser <a download>.
  */
@@ -182,7 +261,6 @@ export function saveBytesSmart(
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     try {
       if (bridge.beginFileSave(id, filename, mimeType)) {
-        // 384 KB raw -> ~512 KB base64 per chunk, well below Android's 1 MB Binder limit.
         const CHUNK = 384 * 1024;
         for (let offset = 0; offset < bytes.byteLength; offset += CHUNK) {
           const slice = bytes.subarray(
@@ -221,22 +299,4 @@ export function saveBytesSmart(
   anchor.remove();
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
   return true;
-}
-
-export async function notifyBackgroundComplete(
-  title: string,
-  body: string
-): Promise<void> {
-  if (
-    typeof window === "undefined" ||
-    !("Notification" in window) ||
-    Notification.permission !== "granted"
-  ) {
-    return;
-  }
-  try {
-    new Notification(title, { body, icon: "/icon.svg" });
-  } catch {
-    // Some mobile browsers require SW notification; silently ignore.
-  }
 }

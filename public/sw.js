@@ -18,8 +18,12 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
-  // Never intercept API calls or cross-origin requests.
-  if (url.origin !== self.location.origin || url.pathname.startsWith("/api/")) {
+  // Never intercept API calls, APK binary downloads, or cross-origin requests.
+  if (
+    url.origin !== self.location.origin ||
+    url.pathname.startsWith("/api/") ||
+    url.pathname.endsWith(".apk")
+  ) {
     return;
   }
   event.respondWith(

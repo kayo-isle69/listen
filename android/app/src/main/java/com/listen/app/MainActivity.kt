@@ -23,6 +23,10 @@ import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
@@ -31,6 +35,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private val pendingSaves = ConcurrentHashMap<String, PendingFileSave>()
+    private var lastImeVisible = false
 
     private data class PendingFileSave(
         val tempFile: File,
@@ -42,9 +47,13 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        @Suppress("DEPRECATION")
         window.statusBarColor = Color.parseColor("#090a0b")
-        window.navigationBarColor = Color.parseColor("#090a0b")
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = Color.TRANSPARENT
 
+        DownloadForegroundService.ensureChannels(this)
         requestNotificationPermissionIfNeeded()
 
         webView = WebView(this).apply {
@@ -55,7 +64,7 @@ class MainActivity : AppCompatActivity() {
             settings.mediaPlaybackRequiresUserGesture = false
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             settings.cacheMode = WebSettings.LOAD_DEFAULT
-            settings.userAgentString = "${settings.userAgentString} ListenAndroid/1.0"
+            settings.userAgentString = "${settings.userAgentString} ListenAndroid/1.1"
 
             webChromeClient = WebChromeClient()
             webViewClient = object : WebViewClient() {
@@ -76,7 +85,27 @@ class MainActivity : AppCompatActivity() {
             addJavascriptInterface(ListenJsBridge(), "AndroidListen")
         }
 
+        // Pad top for status bar / notch and bottom only when soft keyboard is visible;
+        // bottom system nav bar stays hidden until swiped up (matching cafe-timer).
+        ViewCompat.setOnApplyWindowInsetsListener(webView) { view, insets ->
+            val statusTop = insets.getInsets(WindowInsetsCompat.Type.statusBars()).top
+            val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
+            val imeBottom = if (imeVisible) {
+                insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            } else {
+                0
+            }
+            view.setPadding(0, statusTop, 0, imeBottom)
+
+            if (lastImeVisible && !imeVisible) {
+                view.postDelayed({ hideSystemNavBar() }, 100)
+            }
+            lastImeVisible = imeVisible
+            insets
+        }
+
         setContentView(webView)
+        hideSystemNavBar()
 
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState)
@@ -98,6 +127,19 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    override fun onResume() {
+        super.onResume()
+        webView.resumeTimers()
+        hideSystemNavBar()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            hideSystemNavBar()
+        }
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         webView.saveState(outState)
@@ -114,6 +156,15 @@ class MainActivity : AppCompatActivity() {
         startService(stopIntent)
         webView.destroy()
         super.onDestroy()
+    }
+
+    private fun hideSystemNavBar() {
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.navigationBars())
+        controller.isAppearanceLightStatusBars = false
+        controller.isAppearanceLightNavigationBars = false
     }
 
     private fun requestNotificationPermissionIfNeeded() {
@@ -144,19 +195,58 @@ class MainActivity : AppCompatActivity() {
     private inner class ListenJsBridge {
 
         @JavascriptInterface
-        fun setDownloading(active: Boolean, title: String, subtitle: String) {
-            runOnUiThread {
-                val intent = Intent(this@MainActivity, DownloadForegroundService::class.java)
-                if (active) {
-                    intent.action = DownloadForegroundService.ACTION_START_OR_UPDATE
-                    intent.putExtra(DownloadForegroundService.EXTRA_TITLE, title)
-                    intent.putExtra(DownloadForegroundService.EXTRA_SUBTITLE, subtitle)
-                    ContextCompat.startForegroundService(this@MainActivity, intent)
-                } else {
-                    intent.action = DownloadForegroundService.ACTION_STOP
-                    startService(intent)
+        fun setDownloading(active: Boolean, percent: Int, title: String, subtitle: String) {
+            if (!active) {
+                val intent = Intent(this@MainActivity, DownloadForegroundService::class.java).apply {
+                    action = DownloadForegroundService.ACTION_STOP
                 }
+                startService(intent)
+                return
             }
+
+            if (DownloadForegroundService.isRunning) {
+                DownloadForegroundService.updateProgressDirect(
+                    this@MainActivity,
+                    percent,
+                    title,
+                    subtitle
+                )
+                return
+            }
+
+            runOnUiThread {
+                val intent = Intent(this@MainActivity, DownloadForegroundService::class.java).apply {
+                    action = DownloadForegroundService.ACTION_START_OR_UPDATE
+                    putExtra(DownloadForegroundService.EXTRA_PERCENT, percent.coerceIn(0, 100))
+                    putExtra(DownloadForegroundService.EXTRA_TITLE, title)
+                    putExtra(DownloadForegroundService.EXTRA_SUBTITLE, subtitle)
+                }
+                ContextCompat.startForegroundService(this@MainActivity, intent)
+            }
+        }
+
+        @JavascriptInterface
+        fun updateProgress(percent: Int, title: String, subtitle: String) {
+            if (DownloadForegroundService.isRunning) {
+                DownloadForegroundService.updateProgressDirect(
+                    this@MainActivity,
+                    percent,
+                    title,
+                    subtitle
+                )
+            } else {
+                setDownloading(true, percent, title, subtitle)
+            }
+        }
+
+        @JavascriptInterface
+        fun notifyAlert(title: String, body: String, isError: Boolean) {
+            DownloadForegroundService.postSoundAlert(
+                this@MainActivity,
+                title,
+                body,
+                isError
+            )
         }
 
         @JavascriptInterface
@@ -250,6 +340,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
-        private const val APP_URL = "https://listendl.vercel.app"
+        private const val APP_URL = "https://listendl.vercel.app/app"
     }
 }
