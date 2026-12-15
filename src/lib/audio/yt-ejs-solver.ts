@@ -16,7 +16,6 @@ interface SolverResponseItem {
 
 interface SolverOutput {
   type: "result" | "error";
-  preprocessed_player?: string;
   responses?: SolverResponseItem[];
   error?: string;
 }
@@ -26,7 +25,7 @@ type JscFn = (input: Record<string, unknown>) => SolverOutput;
 interface CachedPlayer {
   jsPath: string;
   sts: number;
-  preprocessedPlayer: string;
+  playerJs: string;
   cachedAt: number;
 }
 
@@ -36,20 +35,23 @@ const TV_UA = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
 const WEB_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-let solverFn: JscFn | null = null;
+let compiledScripts: { lib: vm.Script; core: vm.Script } | null = null;
 let cachedPlayer: CachedPlayer | null = null;
 
-function getSolver(): JscFn {
-  if (solverFn) return solverFn;
+function createCleanSolver(): JscFn {
+  if (!compiledScripts) {
+    const ejsDir = path.join(process.cwd(), "src", "lib", "audio", "ejs");
+    compiledScripts = {
+      lib: new vm.Script(
+        readFileSync(path.join(ejsDir, "yt.solver.lib.min.js"), "utf8")
+      ),
+      core: new vm.Script(
+        readFileSync(path.join(ejsDir, "yt.solver.core.min.js"), "utf8")
+      ),
+    };
+  }
 
-  const ejsDir = path.join(process.cwd(), "src", "lib", "audio", "ejs");
-  const libJs = readFileSync(path.join(ejsDir, "yt.solver.lib.min.js"), "utf8");
-  const coreJs = readFileSync(
-    path.join(ejsDir, "yt.solver.core.min.js"),
-    "utf8"
-  );
-
-  // Isolated VM context with only the standard Web/JS globals needed by meriyah/astring/ejs.
+  // Fresh isolated VM context per solve so player globals never leak between tracks.
   const ctx = vm.createContext({
     console,
     URL,
@@ -61,21 +63,19 @@ function getSolver(): JscFn {
     structuredClone,
   });
 
-  vm.runInContext(libJs, ctx);
+  compiledScripts.lib.runInContext(ctx);
   const mods = (ctx as { lib?: { lib?: Record<string, unknown> } }).lib?.lib;
   (ctx as Record<string, unknown>).require = (name: string) => {
     if (mods && name in mods) return mods[name];
     throw new Error(`Unsupported solver module: ${name}`);
   };
-  vm.runInContext(coreJs, ctx);
+  compiledScripts.core.runInContext(ctx);
 
   const exported = (ctx as { jsc?: JscFn | { default?: JscFn } }).jsc;
   const fn = typeof exported === "function" ? exported : exported?.default;
   if (typeof fn !== "function") {
     throw new Error("Failed to initialize yt-dlp/ejs solver.");
   }
-
-  solverFn = fn;
   return fn;
 }
 
@@ -108,7 +108,7 @@ export function buildAllSapisidAuthHeaders(
 async function fetchPlayerConfig(
   videoId: string,
   cookieHeader: string
-): Promise<{ sts: number; jsPath: string; playerJs: string }> {
+): Promise<CachedPlayer> {
   const watchRes = await fetch(
     `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}&hl=en`,
     {
@@ -138,7 +138,7 @@ async function fetchPlayerConfig(
     throw new Error(`Player JS HTTP ${jsRes.status}`);
   }
   const playerJs = await jsRes.text();
-  return { sts: Number(stsRaw), jsPath, playerJs };
+  return { sts: Number(stsRaw), jsPath, playerJs, cachedAt: Date.now() };
 }
 
 export interface SolvedAudioFormat {
@@ -152,7 +152,8 @@ export interface SolvedAudioFormat {
 /**
  * Fetch audio streams via YouTube's `tv_downgraded` client (`TVHTML5` `5.20260707`)
  * using `YOUTUBE_COOKIES` and decipher `sig` + `n` in-process with `yt-dlp/ejs`.
- * Preprocessed player code is cached across requests so subsequent playlist tracks solve in <10ms.
+ * Caches `{ sts, playerJs }` across requests and uses `type: "player"` in a clean VM
+ * (avoiding `preprocessed_player` breakage on YouTube's `tcl` player).
  */
 export async function fetchAuthenticatedTvAudioFormats(
   videoId: string,
@@ -163,18 +164,11 @@ export async function fetchAuthenticatedTvAudioFormats(
   const haveWarmCache =
     cachedPlayer !== null && now - cachedPlayer.cachedAt < PLAYER_TTL_MS;
 
-  let sts: number;
-  let playerJs: string | null = null;
-  let jsPath = cachedPlayer?.jsPath ?? "";
-
-  if (haveWarmCache && cachedPlayer) {
-    sts = cachedPlayer.sts;
-  } else {
-    const cfg = await fetchPlayerConfig(videoId, cookieHeader);
-    sts = cfg.sts;
-    jsPath = cfg.jsPath;
-    playerJs = cfg.playerJs;
-  }
+  let player =
+    haveWarmCache && cachedPlayer
+      ? cachedPlayer
+      : await fetchPlayerConfig(videoId, cookieHeader);
+  cachedPlayer = player;
 
   const callTvPlayer = async (sigTimestamp: number) => {
     const headers: Record<string, string> = {
@@ -219,16 +213,13 @@ export async function fetchAuthenticatedTvAudioFormats(
     return (await res.json()) as any;
   };
 
-  let data = await callTvPlayer(sts);
+  let data = await callTvPlayer(player.sts);
 
   // If cached STS went stale after a YouTube player rollout, refresh once.
   if (data?.playabilityStatus?.status !== "OK" && haveWarmCache) {
-    cachedPlayer = null;
-    const cfg = await fetchPlayerConfig(videoId, cookieHeader);
-    sts = cfg.sts;
-    jsPath = cfg.jsPath;
-    playerJs = cfg.playerJs;
-    data = await callTvPlayer(sts);
+    player = await fetchPlayerConfig(videoId, cookieHeader);
+    cachedPlayer = player;
+    data = await callTvPlayer(player.sts);
   }
 
   if (data?.playabilityStatus?.status !== "OK") {
@@ -294,37 +285,12 @@ export async function fetchAuthenticatedTvAudioFormats(
   const nMap: Record<string, string> = {};
 
   if (requests.length > 0) {
-    const solve = getSolver();
-    let solved: SolverOutput;
-
-    if (cachedPlayer && !playerJs) {
-      solved = solve({
-        type: "preprocessed",
-        preprocessed_player: cachedPlayer.preprocessedPlayer,
-        requests,
-      });
-    } else {
-      if (!playerJs) {
-        const cfg = await fetchPlayerConfig(videoId, cookieHeader);
-        sts = cfg.sts;
-        jsPath = cfg.jsPath;
-        playerJs = cfg.playerJs;
-      }
-      solved = solve({
-        type: "player",
-        player: playerJs,
-        output_preprocessed: true,
-        requests,
-      });
-      if (solved.type === "result" && solved.preprocessed_player) {
-        cachedPlayer = {
-          jsPath,
-          sts,
-          preprocessedPlayer: solved.preprocessed_player,
-          cachedAt: Date.now(),
-        };
-      }
-    }
+    const solve = createCleanSolver();
+    const solved = solve({
+      type: "player",
+      player: player.playerJs,
+      requests,
+    });
 
     if (solved.type !== "result" || !solved.responses) {
       throw new Error(`EJS solver error: ${solved.error || "unknown"}`);
